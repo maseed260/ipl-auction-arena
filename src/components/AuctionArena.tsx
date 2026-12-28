@@ -38,6 +38,24 @@ import type {
 } from '@/lib/types';
 import { PlayerAvatarCard } from './PlayerAvatarCard';
 import { SoldOverlay } from './SoldOverlay';
+import {
+  playBidSound,
+  playFanfareSound,
+  playPassSound,
+  playRtmSound,
+  playSoldSound,
+  playTickSound,
+  playUnsoldSound,
+} from '@/lib/sounds';
+
+const SESSION_KEY = 't20_auction_session_v1';
+
+interface SavedSession {
+  roomCode: string;
+  myTeamId: string;
+  displayName: string;
+  franchiseId: string;
+}
 
 type ActiveTab = 'lobby' | 'auction' | 'squad' | 'results';
 
@@ -119,8 +137,15 @@ export function AuctionArena() {
   const [reactions, setReactions] = useState<ReactionBurst[]>([]);
   const [soldBanner, setSoldBanner] = useState<SoldBannerState | null>(null);
   const [copied, setCopied] = useState(false);
+  const [soundOn, setSoundOn] = useState(true);
+  const [restoringSession, setRestoringSession] = useState(false);
 
   const finalizedKeyRef = useRef<string>('');
+  const lastTickSecRef = useRef<number>(-1);
+  const soundOnRef = useRef<boolean>(true);
+  useEffect(() => {
+    soundOnRef.current = soundOn;
+  }, [soundOn]);
 
   const myTeam = useMemo(
     () => room?.participants.find((p) => p.id === myTeamId) ?? null,
@@ -184,6 +209,40 @@ export function AuctionArena() {
       room.inUnsoldRound
     );
   }, [room, currentPlayer]);
+
+  const hasPassed = useMemo(
+    () => Boolean(room && myTeam && room.passedTeamIds.includes(myTeam.id)),
+    [room, myTeam]
+  );
+
+  const isHomeFranchiseRtm = useMemo(
+    () =>
+      Boolean(
+        currentPlayer &&
+          myTeam &&
+          room &&
+          room.config.rtmPerTeam > 0 &&
+          myTeam.rtmRemaining > 0 &&
+          currentPlayer.homeFranchise === myTeam.franchiseId
+      ),
+    [currentPlayer, myTeam, room]
+  );
+
+  const saveSession = useCallback((session: SavedSession) => {
+    try {
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+      // ignore storage quota / private mode errors
+    }
+  }, []);
+
+  const clearSession = useCallback(() => {
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   // Preload next 2 players' optional images
   useEffect(() => {
@@ -392,6 +451,10 @@ export function AuctionArena() {
           ).amount
         : 0;
 
+      if (soundOnRef.current) {
+        if (via === 'UNSOLD') playUnsoldSound();
+        else playSoldSound();
+      }
       setSoldBanner({
         player: currentPlayer,
         winnerLabel: winnerTeam ? `${winnerTeam.franchiseId} (${winnerTeam.displayName})` : null,
@@ -505,6 +568,13 @@ export function AuctionArena() {
     const tick = () => {
       const remaining = Math.max(0, (room.timerEndsAt ?? 0) - Date.now());
       setTimeLeftMs(remaining);
+      const secLeft = Math.ceil(remaining / 1000);
+      if (secLeft >= 1 && secLeft <= 3 && secLeft !== lastTickSecRef.current) {
+        lastTickSecRef.current = secLeft;
+        if (soundOnRef.current) playTickSound(secLeft === 1);
+      } else if (secLeft > 3) {
+        lastTickSecRef.current = -1;
+      }
       if (remaining === 0 && (room.mode === 'DEMO' || myTeam?.isHost)) {
         finalizePlayer(false);
       }
@@ -741,8 +811,14 @@ export function AuctionArena() {
 
       setMyTeamId(teamId);
       setSelectedFranchise(chosen);
+      saveSession({
+        roomCode: code,
+        myTeamId: teamId,
+        displayName: cleanName,
+        franchiseId: chosen,
+      });
       await fetchSupabaseRoom(code);
-      setActiveTab(roomRow.phase === 'AUCTION' ? 'auction' : 'lobby');
+      setActiveTab(roomRow.phase === 'AUCTION' ? 'auction' : roomRow.phase === 'FINISHED' ? 'results' : 'lobby');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not join room.');
     } finally {
@@ -841,9 +917,9 @@ export function AuctionArena() {
   // Place Bid / RTM
   const handleBid = async (isRtm = false) => {
     if (!room || !myTeam || !currentPlayer) return;
-    const amount = isRtm ? room.currentBid : nextBidAmount;
-    if (!isRtm && !bidCheck.allowed) return;
+    if (!isRtm && (hasPassed || !bidCheck.allowed)) return;
     if (isRtm && !rtmAvailable) return;
+    const amount = isRtm ? room.currentBid : nextBidAmount;
 
     if (room.mode === 'MULTIPLAYER') {
       const sb = getSupabaseClient();
@@ -858,9 +934,17 @@ export function AuctionArena() {
       if (data && data.ok === false) {
         setErrorMsg(data.error ?? 'Bid rejected.');
         setTimeout(() => setErrorMsg(null), 2200);
+      } else if (soundOnRef.current) {
+        if (isRtm) playRtmSound();
+        else playBidSound();
       }
       await fetchSupabaseRoom(room.code);
       return;
+    }
+
+    if (soundOnRef.current) {
+      if (isRtm) playRtmSound();
+      else playBidSound();
     }
 
     const entry: BidEntry = {
@@ -893,13 +977,28 @@ export function AuctionArena() {
     });
   };
 
-  // Pass current player
-  const handlePass = () => {
+  // Pass current player (locks BID for this player & syncs to Supabase)
+  const handlePass = async () => {
     if (!room || !myTeam) return;
+    if (room.highestBidderId === myTeam.id) return;
+    if (room.passedTeamIds.includes(myTeam.id)) return;
+
+    if (soundOnRef.current) playPassSound();
+    const updatedPassed = [...room.passedTeamIds, myTeam.id];
+
     setRoom((prev) => {
       if (!prev || prev.passedTeamIds.includes(myTeam.id)) return prev;
       return { ...prev, passedTeamIds: [...prev.passedTeamIds, myTeam.id] };
     });
+
+    if (room.mode === 'MULTIPLAYER') {
+      const sb = getSupabaseClient();
+      if (!sb) return;
+      await sb
+        .from('auction_rooms')
+        .update({ passed_team_ids: updatedPassed })
+        .eq('code', room.code);
+    }
   };
 
   // Send emoji reaction
@@ -916,13 +1015,23 @@ export function AuctionArena() {
     }
   };
 
-  // End Auction early (host demo/testing control)
-  const endAuctionNow = () => {
+  // End Auction early (synced to Supabase so ALL participants see Final Reveal!)
+  const endAuctionNow = async () => {
     if (!room) return;
     setSoldBanner(null);
     setRoom({ ...room, phase: 'FINISHED', timerEndsAt: null });
     setActiveTab('results');
     setLockedToast(false);
+    if (soundOnRef.current) playFanfareSound();
+
+    if (room.mode === 'MULTIPLAYER') {
+      const sb = getSupabaseClient();
+      if (!sb) return;
+      await sb
+        .from('auction_rooms')
+        .update({ phase: 'FINISHED', timer_ends_at: null })
+        .eq('code', room.code);
+    }
   };
 
   const tryOpenResults = () => {
@@ -948,13 +1057,69 @@ export function AuctionArena() {
     return evaluateAuction(room.participants, room.config);
   }, [room]);
 
-  // Pre-fill room code from URL query param (?room=XXXXXX)
+  // Pre-fill room code from URL query param (?room=XXXXXX) & auto-rejoin saved session
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const code = params.get('room');
-    if (code) setJoinCode(code.toUpperCase());
-  }, []);
+    const urlCode = params.get('room')?.toUpperCase() ?? null;
+    if (urlCode) setJoinCode(urlCode);
+
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as SavedSession;
+      if (!saved?.roomCode || !saved?.myTeamId) return;
+      if (saved.displayName) setDisplayName(saved.displayName);
+      if (saved.franchiseId) setSelectedFranchise(saved.franchiseId);
+
+      // If user opened a different room invite link, let them join that instead
+      if (urlCode && urlCode !== saved.roomCode) return;
+
+      const sb = getSupabaseClient();
+      if (!sb) return;
+
+      setRestoringSession(true);
+      (async () => {
+        try {
+          const { data: partRow } = await sb
+            .from('room_participants')
+            .select('id, room_code, franchise_id')
+            .eq('id', saved.myTeamId)
+            .eq('room_code', saved.roomCode)
+            .single();
+          if (!partRow) {
+            clearSession();
+            return;
+          }
+          const { data: roomRow } = await sb
+            .from('auction_rooms')
+            .select('phase')
+            .eq('code', saved.roomCode)
+            .single();
+          if (!roomRow) {
+            clearSession();
+            return;
+          }
+          setMyTeamId(saved.myTeamId);
+          setSelectedFranchise(partRow.franchise_id);
+          await fetchSupabaseRoom(saved.roomCode);
+          setActiveTab(
+            roomRow.phase === 'AUCTION'
+              ? 'auction'
+              : roomRow.phase === 'FINISHED'
+                ? 'results'
+                : 'lobby'
+          );
+        } catch {
+          clearSession();
+        } finally {
+          setRestoringSession(false);
+        }
+      })();
+    } catch {
+      clearSession();
+    }
+  }, [clearSession, fetchSupabaseRoom]);
 
   const timerDurationMs = (room?.config.timerSeconds ?? 10) * 1000;
   const timerRatio = Math.max(0, Math.min(1, timeLeftMs / timerDurationMs));
@@ -971,6 +1136,7 @@ export function AuctionArena() {
           onClick={() => {
             if (!room) return;
             if (confirm('Leave this auction room and return home?')) {
+              clearSession();
               setRoom(null);
               setSoldBanner(null);
             }
@@ -1002,6 +1168,14 @@ export function AuctionArena() {
         </button>
 
         <div className="meta-pills">
+          <button
+            type="button"
+            className="btn-chip"
+            onClick={() => setSoundOn((prev) => !prev)}
+            title={soundOn ? 'Mute sound effects' : 'Enable sound effects'}
+          >
+            {soundOn ? '🔊 SFX On' : '🔇 SFX Off'}
+          </button>
           {room ? (
             <>
               <span className="pill">
@@ -1022,6 +1196,12 @@ export function AuctionArena() {
           )}
         </div>
       </header>
+
+      {restoringSession && !room && (
+        <div className="toast pop-in">
+          <span>Rejoining your previous auction room…</span>
+        </div>
+      )}
 
       {/* ==================== LANDING PAGE ==================== */}
       {!room && (
@@ -1468,11 +1648,12 @@ export function AuctionArena() {
                       </div>
                     </div>
                     <div className="stat-tile">
-                      <div className="lbl">Squad · Marquee · OS</div>
+                      <div className="lbl">Squad · Marquee · OS · RTM</div>
                       <div className="val tabular">
                         {myTeam.boughtPlayers.length}/{room.config.squadSize} · M:
                         {getTeamMarqueeCount(myTeam)}/{room.config.maxMarquee} · OS:
-                        {getTeamOverseasCount(myTeam)}/{room.config.maxOverseas}
+                        {getTeamOverseasCount(myTeam)}/{room.config.maxOverseas} · RTM:
+                        {myTeam.rtmRemaining}
                       </div>
                     </div>
                   </div>
@@ -1992,6 +2173,7 @@ export function AuctionArena() {
                   </div>
                   <button
                     onClick={() => {
+                      clearSession();
                       setRoom(null);
                       setSoldBanner(null);
                     }}
