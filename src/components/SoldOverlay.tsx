@@ -21,6 +21,20 @@ export function SoldOverlay({
   isHost,
 }: SoldOverlayProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const onContinueRef = useRef(onContinue);
+  useEffect(() => {
+    onContinueRef.current = onContinue;
+  }, [onContinue]);
+
+  useEffect(() => {
+    const delayMs = via === 'UNSOLD' ? 1400 : 2400;
+    const t = setTimeout(() => {
+      onContinueRef.current();
+    }, delayMs);
+    return () => clearTimeout(t);
+  }, [player.id, via]);
+
+  void isHost;
 
   useEffect(() => {
     if (via === 'UNSOLD' || !canvasRef.current) return;
@@ -160,9 +174,17 @@ export function SoldOverlay({
             : `Hammer price: ₹${pricePaid.toFixed(1)} Cr · ${player.tier} ${player.role}`}
         </div>
 
-        <button onClick={onContinue} className="btn btn-primary" style={{ marginTop: 16 }}>
-          {isHost ? 'Next Player →' : 'Continue →'}
-        </button>
+        <div
+          style={{
+            marginTop: 14,
+            fontSize: 12,
+            fontWeight: 700,
+            color: 'var(--ink-muted)',
+            letterSpacing: '0.02em',
+          }}
+        >
+          Next player coming up automatically…
+        </div>
       </div>
     </div>
   );
