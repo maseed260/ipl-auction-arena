@@ -76,8 +76,12 @@ export function evaluateTeam(
   const marqueeCount = getTeamMarqueeCount(team);
   const osCount = getTeamOverseasCount(team);
 
-  if (players.length < config.squadSize) {
-    violations.push(`Squad incomplete (${players.length}/${config.squadSize} players)`);
+  const minSquad = config.minSquadSize ?? config.squadSize;
+  if (players.length < minSquad) {
+    violations.push(`Squad incomplete (${players.length}/${minSquad} min players)`);
+  }
+  if (players.length > config.squadSize) {
+    violations.push(`Exceeded max squad size (${players.length}/${config.squadSize})`);
   }
   if (roleCounts.BAT < config.minBat) {
     violations.push(`Only ${roleCounts.BAT} BAT (min ${config.minBat})`);

@@ -60,9 +60,10 @@ export interface Franchise {
 export interface RoomConfig {
   startingPurse: number; // Cr
   timerSeconds: 5 | 8 | 10;
-  squadSize: number; // e.g., 15
+  minSquadSize?: number; // e.g., 18 (defaults to 18)
+  squadSize: number; // max squad size, e.g., 25
   maxMarquee: number; // e.g., 2
-  maxOverseas: number; // e.g., 4
+  maxOverseas: number; // e.g., 7
   perPlayerCap: number; // e.g., 30 (0 = no cap)
   minBat: number; // e.g., 4
   minBowl: number; // e.g., 5

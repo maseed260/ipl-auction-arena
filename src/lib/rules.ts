@@ -75,17 +75,19 @@ export function getMissingRoleCounts(team: TeamParticipant, config: RoomConfig):
 
 /**
  * Dynamic max bid formula:
- * Always reserve enough purse to fill every remaining mandatory slot at minBasePrice.
+ * Always reserve enough purse to fill every remaining minimum squad slot (minSquadSize) at minBasePrice.
  * Also applies the optional host per-player price cap.
  */
 export function getMaxAllowedBid(
   team: TeamParticipant,
   config: RoomConfig
 ): number {
-  const slotsRemaining = config.squadSize - team.boughtPlayers.length;
-  if (slotsRemaining <= 0) return 0;
+  const maxSlotsRemaining = config.squadSize - team.boughtPlayers.length;
+  if (maxSlotsRemaining <= 0) return 0;
 
-  const reserve = Math.max(0, slotsRemaining - 1) * config.minBasePrice;
+  const minSquad = config.minSquadSize ?? config.squadSize;
+  const minSlotsRemaining = Math.max(0, minSquad - team.boughtPlayers.length);
+  const reserve = Math.max(0, minSlotsRemaining - 1) * config.minBasePrice;
   const purseSafeMax = Math.max(0, roundCr(team.purseRemaining - reserve));
 
   if (config.perPlayerCap > 0) {
@@ -150,21 +152,6 @@ export function checkBidEligibility(
     }
   }
 
-  // Slot protection: if remaining slots == missing mandatory roles, only allow missing roles
-  const missing = getMissingRoleCounts(team, config);
-  if (slotsRemaining <= missing.totalNeeded && missing[player.role] === 0) {
-    const neededLabels = (['BAT', 'BOWL', 'AR', 'WK'] as PlayerRole[])
-      .filter((r) => missing[r] > 0)
-      .map((r) => `${missing[r]} ${r}`)
-      .join(', ');
-    return {
-      allowed: false,
-      code: 'SLOT_PROTECT',
-      reason: `Slot locked! Must fill: ${neededLabels}.`,
-      maxAllowedBid,
-    };
-  }
-
   // Per-player cap
   if (config.perPlayerCap > 0 && nextBid > config.perPlayerCap) {
     return {
@@ -177,12 +164,14 @@ export function checkBidEligibility(
 
   // Dynamic purse reserve
   if (nextBid > maxAllowedBid) {
+    const minSquad = config.minSquadSize ?? config.squadSize;
+    const minSlotsLeft = Math.max(0, minSquad - team.boughtPlayers.length);
     return {
       allowed: false,
       code: 'INSUFFICIENT_PURSE',
       reason: `Max safe bid is ₹${maxAllowedBid.toFixed(1)} Cr (must reserve ₹${(
-        Math.max(0, slotsRemaining - 1) * config.minBasePrice
-      ).toFixed(1)} Cr for remaining slots).`,
+        Math.max(0, minSlotsLeft - 1) * config.minBasePrice
+      ).toFixed(1)} Cr to reach min ${minSquad} players).`,
       maxAllowedBid,
     };
   }
@@ -204,37 +193,34 @@ export function canUseRtm(
   return check.allowed;
 }
 
-/** Teams that still have an open squad slot and can legally buy another Marquee player. */
-export function getMarqueeEligibleTeams(
+/** Teams that can legally buy this player (open squad slot + tier/overseas caps respected). */
+export function getEligibleTeamsForPlayer(
+  player: Player,
   participants: TeamParticipant[],
   config: RoomConfig
 ): TeamParticipant[] {
   return participants.filter((team) => {
-    const slotsLeft = config.squadSize - team.boughtPlayers.length;
-    if (slotsLeft <= 0) return false;
-    return getTeamMarqueeCount(team) < config.maxMarquee;
+    if (team.boughtPlayers.length >= config.squadSize) return false;
+    if (player.tier === 'MARQUEE' && getTeamMarqueeCount(team) >= config.maxMarquee) {
+      return false;
+    }
+    if (player.isOverseas && getTeamOverseasCount(team) >= config.maxOverseas) {
+      return false;
+    }
+    return true;
   });
 }
 
 /**
  * Returns true if NO team in the room can legally buy this player anymore
- * (e.g., all teams hit their Marquee cap or filled their squads).
+ * (e.g., all teams hit their squad cap, Marquee cap, or overseas cap).
  */
 export function shouldAutoSkipPlayer(
   player: Player,
   participants: TeamParticipant[],
   config: RoomConfig
 ): boolean {
-  const withOpenSlots = participants.filter(
-    (t) => t.boughtPlayers.length < config.squadSize
-  );
-  if (withOpenSlots.length === 0) return true;
-
-  if (player.tier === 'MARQUEE') {
-    return getMarqueeEligibleTeams(participants, config).length === 0;
-  }
-
-  return false;
+  return getEligibleTeamsForPlayer(player, participants, config).length === 0;
 }
 
 export interface FairOpeningBid {
@@ -245,10 +231,10 @@ export interface FairOpeningBid {
 
 /**
  * Computes the opening bid for a player.
- * Fair Solo-Slot Rule: When only 1 team still has a Marquee slot left (all rivals
- * already maxed out their Marquee quota), raise the floor to 75% of the room's
- * average Marquee sale price so far (clamped by that team's max safe bid) so
- * stars don't get stolen uncontested at base price.
+ * Fair Solo-Bidder Rule (ALL tiers): When only 1 team can legally bid on this player
+ * (all rivals hit their cap for this tier/overseas/squad), raise the opening floor to
+ * 75% of the room's average sale price across all sold players in the SAME tier so far
+ * (clamped by that solo team's max safe bid).
  */
 export function getFairOpeningBid(
   player: Player,
@@ -261,28 +247,28 @@ export function getFairOpeningBid(
     ? roundCr(Math.max(config.minBasePrice, player.basePrice * 0.5))
     : player.basePrice;
 
-  if (player.tier !== 'MARQUEE' || isUnsoldRound) {
+  if (isUnsoldRound) {
     return { amount: normalBase, adjusted: false };
   }
 
-  const eligible = getMarqueeEligibleTeams(participants, config);
+  const eligible = getEligibleTeamsForPlayer(player, participants, config);
   if (eligible.length !== 1) {
     return { amount: normalBase, adjusted: false };
   }
 
-  const marqueeSales = soldRecords.filter((rec) => {
+  const tierSales = soldRecords.filter((rec) => {
     if (!rec.winnerTeamId || rec.pricePaid <= 0) return false;
     const p = PLAYER_MAP[rec.playerId];
-    return p?.tier === 'MARQUEE';
+    return p?.tier === player.tier;
   });
 
-  if (marqueeSales.length === 0) {
+  if (tierSales.length === 0) {
     return { amount: normalBase, adjusted: false };
   }
 
-  const avgMarqueePrice =
-    marqueeSales.reduce((sum, rec) => sum + rec.pricePaid, 0) / marqueeSales.length;
-  const targetFloor = roundCr(avgMarqueePrice * 0.75);
+  const avgTierPrice =
+    tierSales.reduce((sum, rec) => sum + rec.pricePaid, 0) / tierSales.length;
+  const targetFloor = roundCr(avgTierPrice * 0.75);
   const soloMax = getMaxAllowedBid(eligible[0], config);
   const clamped = roundCr(Math.min(soloMax, Math.max(normalBase, targetFloor)));
 
@@ -290,7 +276,7 @@ export function getFairOpeningBid(
     return {
       amount: clamped,
       adjusted: true,
-      reason: `Only ${eligible[0].franchiseId} has a Marquee slot left — fair floor set to 75% of avg Marquee sale (₹${avgMarqueePrice.toFixed(1)} Cr).`,
+      reason: `Only ${eligible[0].franchiseId} can bid on this ${player.tier} player — fair floor set to 75% of avg ${player.tier} sale (₹${avgTierPrice.toFixed(1)} Cr).`,
     };
   }
 

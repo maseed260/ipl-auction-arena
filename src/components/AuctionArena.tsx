@@ -1514,11 +1514,11 @@ export function AuctionArena() {
                     <div className="rule-row">
                       <strong>Squad Size</strong>
                       <span className="mono" style={{ fontSize: 15, fontWeight: 900 }}>
-                        {room.config.squadSize}
+                        {room.config.minSquadSize ?? room.config.squadSize}–{room.config.squadSize}
                       </span>
                     </div>
                     <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                      11 starters + backups
+                      Min {room.config.minSquadSize ?? room.config.squadSize} required · Max {room.config.squadSize}
                     </span>
                   </div>
 
@@ -1541,9 +1541,26 @@ export function AuctionArena() {
                         {room.config.maxOverseas}
                       </span>
                     </div>
-                    <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                      Classic IPL squad rule
-                    </span>
+                    {myTeam.isHost && room.phase === 'LOBBY' ? (
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        {[6, 7].map((n) => (
+                          <button
+                            key={n}
+                            onClick={() => updateRoomConfig({ maxOverseas: n })}
+                            className={`btn-chip ${
+                              room.config.maxOverseas === n ? 'active' : ''
+                            }`}
+                            style={{ flex: 1 }}
+                          >
+                            Max {n}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                        Max {room.config.maxOverseas} overseas per squad
+                      </span>
+                    )}
                   </div>
 
                   <div className="rule-tile">
@@ -1560,7 +1577,7 @@ export function AuctionArena() {
                 </div>
 
                 <div className="rule-tile">
-                  <strong>Mandatory Role Minimums (Auto Slot Protection)</strong>
+                  <strong>Mandatory Role Minimums (Checked at Final Reveal)</strong>
                   <div className="role-min-grid">
                     <div className="role-box">
                       <span>BAT</span>
