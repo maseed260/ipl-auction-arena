@@ -16,6 +16,7 @@ import { evaluateAuction } from '@/lib/evaluation';
 import {
   canUseRtm,
   checkBidEligibility,
+  getFairOpeningBid,
   getMaxAllowedBid,
   getMissingRoleCounts,
   getNextBidAmount,
@@ -24,6 +25,7 @@ import {
   getTeamOverseasCount,
   getTeamRoleCounts,
   roundCr,
+  shouldAutoSkipPlayer,
 } from '@/lib/rules';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
 import type {
@@ -172,6 +174,17 @@ export function AuctionArena() {
     );
   }, [room, myTeam, currentPlayer]);
 
+  const fairFloorInfo = useMemo(() => {
+    if (!room || !currentPlayer) return { amount: 0, adjusted: false };
+    return getFairOpeningBid(
+      currentPlayer,
+      room.participants,
+      room.soldRecords,
+      room.config,
+      room.inUnsoldRound
+    );
+  }, [room, currentPlayer]);
+
   // Preload next 2 players' optional images
   useEffect(() => {
     if (!room || room.phase !== 'AUCTION') return;
@@ -299,6 +312,39 @@ export function AuctionArena() {
     }
   }, [room?.phase, activeTab]);
 
+  // Multiplayer safety: silently skip any player nobody can legally buy (e.g. all teams hit Marquee cap)
+  useEffect(() => {
+    if (!room || room.mode !== 'MULTIPLAYER' || room.phase !== 'AUCTION' || !currentPlayer) return;
+    if (!myTeam?.isHost || room.highestBidderId !== null) return;
+    if (!shouldAutoSkipPlayer(currentPlayer, room.participants, room.config)) return;
+
+    const sb = getSupabaseClient();
+    if (!sb) return;
+    const key = `skip:${room.inUnsoldRound ? 'u' : 'm'}:${room.currentIndex}:${currentPlayer.id}`;
+    if (finalizedKeyRef.current === key) return;
+    finalizedKeyRef.current = key;
+
+    const list = room.inUnsoldRound ? room.unsoldQueue : room.queue;
+    const nextPid = list[room.currentIndex + 1];
+    const nextPlayer = nextPid ? PLAYER_MAP[nextPid] : undefined;
+    const nextFairBid = nextPlayer
+      ? getFairOpeningBid(
+          nextPlayer,
+          room.participants,
+          room.soldRecords,
+          room.config,
+          room.inUnsoldRound
+        ).amount
+      : 0;
+
+    sb.rpc('finalize_current_player', {
+      p_room_code: room.code,
+      p_player_id: currentPlayer.id,
+      p_next_base_price: nextFairBid,
+      p_force: true,
+    }).then(() => fetchSupabaseRoom(room.code));
+  }, [room, currentPlayer, myTeam?.isHost, fetchSupabaseRoom]);
+
   // Finalize current player (hammer SOLD! or UNSOLD)
   const finalizePlayer = useCallback(
     async (force = false) => {
@@ -307,17 +353,44 @@ export function AuctionArena() {
       if (finalizedKeyRef.current === key && !force) return;
       finalizedKeyRef.current = key;
 
+      const winnerTeam = room.participants.find((p) => p.id === room.highestBidderId) ?? null;
+      const via: SoldBannerState['via'] = winnerTeam ? 'BID' : 'UNSOLD';
+
+      // Preview post-sale state to determine fair opening price for next player
+      const projectedParticipants = room.participants.map((t) =>
+        winnerTeam && t.id === winnerTeam.id
+          ? {
+              ...t,
+              purseRemaining: roundCr(Math.max(0, t.purseRemaining - room.currentBid)),
+              boughtPlayers: [
+                ...t.boughtPlayers,
+                { playerId: currentPlayer.id, pricePaid: room.currentBid, acquiredVia: 'BID' as const },
+              ],
+            }
+          : t
+      );
+      const projectedSold: SoldRecord[] = [
+        ...room.soldRecords,
+        {
+          playerId: currentPlayer.id,
+          winnerTeamId: winnerTeam?.id ?? null,
+          pricePaid: winnerTeam ? room.currentBid : 0,
+          via,
+        },
+      ];
+
       const list = room.inUnsoldRound ? room.unsoldQueue : room.queue;
       const nextPid = list[room.currentIndex + 1];
       const nextPlayer = nextPid ? PLAYER_MAP[nextPid] : undefined;
-      const nextBasePrice = nextPlayer
-        ? room.inUnsoldRound
-          ? roundCr(Math.max(0.5, nextPlayer.basePrice * 0.5))
-          : nextPlayer.basePrice
+      const nextFairBid = nextPlayer
+        ? getFairOpeningBid(
+            nextPlayer,
+            projectedParticipants,
+            projectedSold,
+            room.config,
+            room.inUnsoldRound
+          ).amount
         : 0;
-
-      const winnerTeam = room.participants.find((p) => p.id === room.highestBidderId) ?? null;
-      const via: SoldBannerState['via'] = winnerTeam ? 'BID' : 'UNSOLD';
 
       setSoldBanner({
         player: currentPlayer,
@@ -332,14 +405,14 @@ export function AuctionArena() {
         await sb.rpc('finalize_current_player', {
           p_room_code: room.code,
           p_player_id: currentPlayer.id,
-          p_next_base_price: nextBasePrice,
+          p_next_base_price: nextFairBid,
           p_force: force,
         });
         await fetchSupabaseRoom(room.code);
         return;
       }
 
-      // Local demo mode state transition
+      // Local demo mode state transition (with auto-skip when all teams hit Marquee cap)
       setRoom((prev) => {
         if (!prev || prev.phase !== 'AUCTION') return prev;
         const participants = prev.participants.map((t) => {
@@ -374,23 +447,34 @@ export function AuctionArena() {
         let nextIndex = prev.currentIndex + 1;
         let inUnsoldRound = prev.inUnsoldRound;
         let phase: AuctionRoomState['phase'] = 'AUCTION';
-        const activeList = inUnsoldRound ? unsoldQueue : prev.queue;
 
-        if (nextIndex >= activeList.length) {
-          if (!inUnsoldRound && unsoldQueue.length > 0) {
-            inUnsoldRound = true;
-            nextIndex = 0;
-          } else {
+        // Advance past any player nobody in the room can legally buy (e.g. all teams at Marquee cap)
+        while (phase === 'AUCTION') {
+          const activeList = inUnsoldRound ? unsoldQueue : prev.queue;
+          if (nextIndex >= activeList.length) {
+            if (!inUnsoldRound && unsoldQueue.length > 0) {
+              inUnsoldRound = true;
+              nextIndex = 0;
+              continue;
+            }
             phase = 'FINISHED';
+            break;
           }
+          const candidateId = activeList[nextIndex];
+          const candidate = candidateId ? PLAYER_MAP[candidateId] : undefined;
+          if (!candidate || shouldAutoSkipPlayer(candidate, participants, prev.config)) {
+            nextIndex++;
+            continue;
+          }
+          break;
         }
 
-        const upcomingId = (inUnsoldRound ? unsoldQueue : prev.queue)[nextIndex];
+        const upcomingId =
+          phase === 'AUCTION' ? (inUnsoldRound ? unsoldQueue : prev.queue)[nextIndex] : undefined;
         const upcomingPlayer = upcomingId ? PLAYER_MAP[upcomingId] : undefined;
         const upcomingBase = upcomingPlayer
-          ? inUnsoldRound
-            ? roundCr(Math.max(0.5, upcomingPlayer.basePrice * 0.5))
-            : upcomingPlayer.basePrice
+          ? getFairOpeningBid(upcomingPlayer, participants, soldRecords, prev.config, inUnsoldRound)
+              .amount
           : 0;
 
         return {
@@ -716,16 +800,19 @@ export function AuctionArena() {
     }
   };
 
-  // Start Auction
+  // Start Auction (shuffled queue mixing all sets + Marquee pool capped to teamCount * maxMarquee)
   const startAuction = async () => {
     if (!room) return;
-    const firstPlayer = PLAYER_MAP[room.queue[0]];
+    const marqueePoolCap = room.participants.length * room.config.maxMarquee;
+    const shuffledQueue = buildDefaultQueue(marqueePoolCap);
+    const firstPlayer = PLAYER_MAP[shuffledQueue[0]];
     const timerEndsAt = Date.now() + room.config.timerSeconds * 1000;
     finalizedKeyRef.current = '';
 
     setRoom({
       ...room,
       phase: 'AUCTION',
+      queue: shuffledQueue,
       currentIndex: 0,
       currentBid: firstPlayer?.basePrice ?? 0.5,
       highestBidderId: null,
@@ -741,6 +828,7 @@ export function AuctionArena() {
         .from('auction_rooms')
         .update({
           phase: 'AUCTION',
+          queue: shuffledQueue,
           current_index: 0,
           current_bid: firstPlayer?.basePrice ?? 0.5,
           highest_bidder_id: null,
@@ -1491,6 +1579,10 @@ export function AuctionArena() {
                           </div>
                         ))}
                       </div>
+
+                      {fairFloorInfo.adjusted && fairFloorInfo.reason && (
+                        <div className="lock-banner">⚖ {fairFloorInfo.reason}</div>
+                      )}
 
                       {/* Current Bid Banner */}
                       <div className="bid-banner">

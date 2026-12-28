@@ -203,3 +203,97 @@ export function canUseRtm(
   const check = checkBidEligibility(team, player, currentBid, highestBidderId, config);
   return check.allowed;
 }
+
+/** Teams that still have an open squad slot and can legally buy another Marquee player. */
+export function getMarqueeEligibleTeams(
+  participants: TeamParticipant[],
+  config: RoomConfig
+): TeamParticipant[] {
+  return participants.filter((team) => {
+    const slotsLeft = config.squadSize - team.boughtPlayers.length;
+    if (slotsLeft <= 0) return false;
+    return getTeamMarqueeCount(team) < config.maxMarquee;
+  });
+}
+
+/**
+ * Returns true if NO team in the room can legally buy this player anymore
+ * (e.g., all teams hit their Marquee cap or filled their squads).
+ */
+export function shouldAutoSkipPlayer(
+  player: Player,
+  participants: TeamParticipant[],
+  config: RoomConfig
+): boolean {
+  const withOpenSlots = participants.filter(
+    (t) => t.boughtPlayers.length < config.squadSize
+  );
+  if (withOpenSlots.length === 0) return true;
+
+  if (player.tier === 'MARQUEE') {
+    return getMarqueeEligibleTeams(participants, config).length === 0;
+  }
+
+  return false;
+}
+
+export interface FairOpeningBid {
+  amount: number;
+  adjusted: boolean;
+  reason?: string;
+}
+
+/**
+ * Computes the opening bid for a player.
+ * Fair Solo-Slot Rule: When only 1 team still has a Marquee slot left (all rivals
+ * already maxed out their Marquee quota), raise the floor to 75% of the room's
+ * average Marquee sale price so far (clamped by that team's max safe bid) so
+ * stars don't get stolen uncontested at base price.
+ */
+export function getFairOpeningBid(
+  player: Player,
+  participants: TeamParticipant[],
+  soldRecords: Array<{ playerId: string; winnerTeamId: string | null; pricePaid: number }>,
+  config: RoomConfig,
+  isUnsoldRound: boolean
+): FairOpeningBid {
+  const normalBase = isUnsoldRound
+    ? roundCr(Math.max(config.minBasePrice, player.basePrice * 0.5))
+    : player.basePrice;
+
+  if (player.tier !== 'MARQUEE' || isUnsoldRound) {
+    return { amount: normalBase, adjusted: false };
+  }
+
+  const eligible = getMarqueeEligibleTeams(participants, config);
+  if (eligible.length !== 1) {
+    return { amount: normalBase, adjusted: false };
+  }
+
+  const marqueeSales = soldRecords.filter((rec) => {
+    if (!rec.winnerTeamId || rec.pricePaid <= 0) return false;
+    const p = PLAYER_MAP[rec.playerId];
+    return p?.tier === 'MARQUEE';
+  });
+
+  if (marqueeSales.length === 0) {
+    return { amount: normalBase, adjusted: false };
+  }
+
+  const avgMarqueePrice =
+    marqueeSales.reduce((sum, rec) => sum + rec.pricePaid, 0) / marqueeSales.length;
+  const targetFloor = roundCr(avgMarqueePrice * 0.75);
+  const soloMax = getMaxAllowedBid(eligible[0], config);
+  const clamped = roundCr(Math.min(soloMax, Math.max(normalBase, targetFloor)));
+
+  if (clamped > normalBase) {
+    return {
+      amount: clamped,
+      adjusted: true,
+      reason: `Only ${eligible[0].franchiseId} has a Marquee slot left — fair floor set to 75% of avg Marquee sale (₹${avgMarqueePrice.toFixed(1)} Cr).`,
+    };
+  }
+
+  return { amount: normalBase, adjusted: false };
+}
+

@@ -1,4 +1,5 @@
 import type { AuctionSetKey, BowlStyle, Player, PlayerRole, PlayerTier } from '@/lib/types';
+import { PLAYER_IMAGE_URLS } from './playerImages';
 
 type RawTuple = [
   name: string,
@@ -276,8 +277,8 @@ export const PLAYERS: Player[] = RAW_PLAYERS.map((row) => {
     batRating,
     bowlRating,
     homeFranchise,
-    // Optional: drop in freely-licensed Wikimedia Commons / Supabase Storage URLs anytime
-    imageUrl: undefined,
+    // Freely-licensed Wikimedia Commons thumbnails (falls back to jersey avatar if unavailable)
+    imageUrl: PLAYER_IMAGE_URLS[makeSlug(name)],
     stats,
   };
 });
@@ -286,6 +287,29 @@ export const PLAYER_MAP: Record<string, Player> = Object.fromEntries(
   PLAYERS.map((p) => [p.id, p])
 );
 
-export function buildDefaultQueue(): string[] {
-  return PLAYERS.map((p) => p.id);
+function shuffleArray<T>(items: T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
 }
+
+/**
+ * Builds a fully randomized auction queue mixing Marquee, Batters, Bowlers,
+ * All-Rounders, Wicketkeepers, and Uncapped Gems together.
+ * Optionally caps the total Marquee players included (e.g., teamCount * maxMarquee).
+ */
+export function buildDefaultQueue(maxMarqueeInPool?: number): string[] {
+  const marquee = shuffleArray(PLAYERS.filter((p) => p.tier === 'MARQUEE'));
+  const others = shuffleArray(PLAYERS.filter((p) => p.tier !== 'MARQUEE'));
+
+  const selectedMarquee =
+    typeof maxMarqueeInPool === 'number' && maxMarqueeInPool >= 0
+      ? marquee.slice(0, maxMarqueeInPool)
+      : marquee;
+
+  return shuffleArray([...selectedMarquee, ...others]).map((p) => p.id);
+}
+
