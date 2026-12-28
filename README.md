@@ -1,36 +1,33 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# T20 Auction Arena
 
-## Getting Started
+A colorful, rule-based multiplayer IPL-style cricket auction game built with **Next.js (App Router)**, **TypeScript**, **Vanilla CSS**, and **Supabase Realtime**.
 
-First, run the development server:
+## Features
+- **Real-time Multiplayer Rooms** — Share a 6-letter room code or link (`?room=CODE`). Works solo vs. 3 smart bots out of the box when Supabase env vars aren't set.
+- **Anti-Ruin Guardrail Rules**
+  - Dynamic Max Bid formula (always reserves purse for remaining mandatory slots)
+  - Marquee / Premium player cap (default max 2 per team)
+  - Overseas player cap (default max 4 per squad)
+  - Optional per-player price cap (stops purse dumps)
+  - Mandatory role minimums (`BAT`, `BOWL`, `AR`, `WK`) with automatic slot protection
+  - Smart bid increments (`+₹0.2 Cr` / `+₹0.5 Cr` / `+₹1.0 Cr`)
+  - Customizable countdown timer (`5s` / `8s` / `10s`) driven by server timestamps + atomic Postgres RPCs (`place_bid`, `finalize_current_player`)
+  - RTM (Right to Match) card & accelerated unsold round
+- **135-Player Curated Database** — Organized into 6 sets (Marquee Stars, Capped Batters, Pace & Spin, All-Rounders, Wicketkeepers, Uncapped Gems) with real career stats and optional `imageUrl` support (auto-fallback to team-colored jersey cards).
+- **Hidden Scoreboard & Final Reveal** — Team ratings, market values, steals, and rankings stay locked until the final hammer drops. Post-auction two-stage evaluation scores every team out of 100 and hands out awards (**Champion**, **Biggest Steal**, **Bidding War King**, **Smartest Purse**).
+- **Broadcast UI & Celebrations** — Vibrant stadium backdrop, frosted-white cards, countdown ring, live emoji reactions, canvas fireworks, and role-specific `SOLD!` animations.
 
+## Deploy on Vercel + Supabase
+1. **Supabase**: Open the SQL Editor in your Supabase project and run [`supabase/schema.sql`](./supabase/schema.sql).
+2. **Vercel**: Import this repository in Vercel and add the environment variables from [`.env.example`](./.env.example):
+   - `NEXT_PUBLIC_SUPABASE_URL`
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
+3. Deploy and share the room link with friends!
+
+## Local Development
 ```bash
+cp .env.example .env.local
+# Fill in your Supabase credentials (optional for Solo vs Bots mode)
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
